@@ -25,7 +25,9 @@
 # =============================================================================
 set -euo pipefail
 
-ZAGROS_CLI_VERSION="1.1.2"
+# issue #5 (smaller #5): the CLI reported 1.1.2 while the panel shipped 1.1.4
+# — support reports became ambiguous. One version for the release.
+ZAGROS_CLI_VERSION="1.1.4"
 SCRIPTS_REPO_RAW="https://raw.githubusercontent.com/ZagrosGM/zagros-scripts"
 PANEL_REPO="ZagrosGM/Zagros"
 PANEL_API="https://api.github.com/repos/${PANEL_REPO}"
@@ -165,10 +167,19 @@ healthcheck_start_interval_supported() {
 # hostctl_json <args...> — runs hostctl, asserts ok:true, prints payload
 hostctl_json() {
     ensure_cmd jq jq >/dev/null
-    local out
-    if ! out="$(hostctl "$@" 2>/dev/null)"; then
-        hostctl "$@" >/dev/null 2>&1 || true
-        die "panel operation failed: hostctl $* (panel container running? try: zagros status)"
+    local out rc=0
+    out="$(hostctl "$@" 2>/dev/null)" || rc=$?
+    # issue #5 (smaller #1): on a non-zero exit the JSON payload carries the
+    # real reason in `.error` — surface it instead of a generic message (the
+    # old code also re-ran the command once more and threw both payloads
+    # away, so e.g. `install-core xray` failures were unactionable).
+    if (( rc != 0 )); then
+        local reason
+        reason="$(printf '%s' "$out" | jq -r 'select(.error) | "\(.error) [code: \(.code // "n/a")]"' 2>/dev/null || true)"
+        if [[ -n "$reason" ]]; then
+            die "panel operation failed: $reason (hostctl $*; panel container running? try: zagros status)"
+        fi
+        die "panel operation failed: hostctl $* (exit $rc; panel container running? try: zagros status)"
     fi
     if [[ "$(printf '%s' "$out" | jq -r '.ok')" != "true" ]]; then
         printf '%s\n' "$out" | jq -r '"error: \(.error) [code: \(.code // "n/a")]"' >&2
@@ -202,6 +213,37 @@ env_set() {  # env_set KEY VALUE — edits $ENV_FILE IN PLACE (inode kept)
         printf '%s=%s\n' "$key" "$value" >> "$ENV_FILE"
     fi
 }
+migrate_build_queue_serializer() {  # issue #20: JSON queue serializer for existing installs
+    # Existing .env files pre-date ZAGROS_BUILD_QUEUE_SERIALIZER, so the panel
+    # and the build worker fell back to RQ's default pickle serializer — a
+    # poisoned queue message is arbitrary code execution. Add the explicit
+    # JSON default ONCE. An operator's own value (any spelling, including an
+    # intentional pickle opt-out) is never overwritten; a missing .env and a
+    # read-only one are no-ops (never fatal).
+    [[ -f "$ENV_FILE" ]] || return 0
+    if grep -qE '^ZAGROS_BUILD_QUEUE_SERIALIZER=' "$ENV_FILE" 2>/dev/null; then
+        return 0
+    fi
+    if [[ ! -w "$ENV_FILE" ]]; then
+        log_warn "cannot add ZAGROS_BUILD_QUEUE_SERIALIZER to $ENV_FILE (not writable) — run as root"
+        return 0
+    fi
+    if grep -qE '^ZAGROS_REDIS_URL=' "$ENV_FILE" 2>/dev/null; then
+        # keep the new key next to the queue URL it belongs to
+        local tmp="$ENV_FILE.tmp.$$"
+        if awk '{print} /^ZAGROS_REDIS_URL=/ && !done {print "ZAGROS_BUILD_QUEUE_SERIALIZER=json"; done=1}' \
+                "$ENV_FILE" > "$tmp"; then
+            cat "$tmp" > "$ENV_FILE" && rm -f "$tmp"
+            log_info "migrated: ZAGROS_BUILD_QUEUE_SERIALIZER=json added to $ENV_FILE (issue #20)"
+        else
+            rm -f "$tmp"
+        fi
+    else
+        printf '\n# ── build system (white-label apps) ──\nZAGROS_BUILD_QUEUE_SERIALIZER=json\n' >> "$ENV_FILE"
+        log_info "migrated: ZAGROS_BUILD_QUEUE_SERIALIZER=json added to $ENV_FILE (issue #20)"
+    fi
+}
+
 migrate_env_file() {  # legacy zagros.env → .env (idempotent, never fatal)
     [[ -f "$LEGACY_ENV_FILE" && ! -f "$ENV_FILE" ]] || return 0
     if [[ ! -d "$ZAGROS_HOME" || ! -w "$ZAGROS_HOME" ]]; then
@@ -459,7 +501,12 @@ YAML
     container_name: zagros-redis
     restart: unless-stopped
     network_mode: host
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    # issue #20: host-network Redis used to listen on 0.0.0.0:6379 with no
+    # password (protected-mode off) — an unauthenticated queue reachable from
+    # the internet. It is a LOCAL queue only: bind loopback (v4+v6) and keep
+    # protected-mode on as a second line of defence.
+    command: ["redis-server", "--save", "", "--appendonly", "no",
+              "--bind", "127.0.0.1 ::1", "--protected-mode", "yes"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -491,11 +538,17 @@ YAML
 )
     case "$db_kind" in
         mysql|mariadb)
-            local img="mysql:8.4" ping="mysqladmin"
+            local img="mysql:8.4" ping="mysqladmin" mysqlx_flag=""
             # MariaDB 11 dropped the mysql*-named client symlinks, so its
             # image only ships mariadb-admin; probing with mysqladmin there
             # never succeeds and the database is declared unhealthy.
-            [[ "$db_kind" == "mariadb" ]] && { img="mariadb:11.5"; ping="mariadb-admin"; }
+            # MariaDB has no mysqlx plugin either, so the X-plugin bind flag
+            # is MySQL-only (an unknown option would abort mariadbd).
+            if [[ "$db_kind" == "mariadb" ]]; then
+                img="mariadb:11.5"; ping="mariadb-admin"
+            else
+                mysqlx_flag=', "--mysqlx-bind-address=127.0.0.1"'
+            fi
             db_svc=$(cat <<YAML
 
   zagros-db:
@@ -505,7 +558,9 @@ YAML
     container_name: zagros-db
     restart: always
     network_mode: host
-    command: ["--port=\${ZAGROS_DB_PORT:-3306}", "--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    # issue #20: bind loopback only — the panel reaches the db on 127.0.0.1
+    # (host network), nothing external may connect to the database port.
+    command: ["--port=\${ZAGROS_DB_PORT:-3306}", "--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--bind-address=127.0.0.1"$mysqlx_flag]
     environment:
       MYSQL_ROOT_PASSWORD: \${ZAGROS_DB_ROOT_PASSWORD:?set ZAGROS_DB_ROOT_PASSWORD in .env}
       MYSQL_DATABASE: zagros
@@ -533,7 +588,9 @@ YAML
     container_name: zagros-db
     restart: always
     network_mode: host
-    command: ["-p", "${ZAGROS_DB_PORT:-5432}"]
+    # issue #20: listen on loopback only — the panel connects via 127.0.0.1
+    # (host network); the database port must never be reachable externally.
+    command: ["-p", "${ZAGROS_DB_PORT:-5432}", "-c", "listen_addresses=127.0.0.1"]
     environment:
       POSTGRES_DB: zagros
       POSTGRES_USER: ${ZAGROS_DB_USER:-zagros}
@@ -632,6 +689,10 @@ TLS_MODE=auto
 # The Redis queue and the build worker ship with the panel — nothing to
 # configure. Pin the worker image with ZAGROS_BUILD_WORKER_TAG if needed.
 ZAGROS_REDIS_URL=redis://127.0.0.1:6379/0
+# issue #20: JSON job serialization (never pickle — a poisoned queue message
+# must not become code execution inside the panel/worker). pickle stays
+# available ONLY as an explicit opt-out for one release: pickle|0|false|no|off.
+ZAGROS_BUILD_QUEUE_SERIALIZER=json
 # ZAGROS_BUILD_WORKER_TAG=latest
 
 # ── database ──
@@ -1678,6 +1739,11 @@ update_apply() {  # update_apply <tag> → 0 ok / 1 failed / 130 interrupted
     # queue URL here (the compose template interpolates it).
     grep -qE "^ZAGROS_REDIS_URL=." "$ENV_FILE" 2>/dev/null \
         || printf '\n# ── build system (white-label apps) ──\nZAGROS_REDIS_URL=redis://127.0.0.1:6379/0\n# ZAGROS_BUILD_WORKER_TAG=latest\n' >> "$ENV_FILE"
+    # issue #20 migration: existing installs pre-date the JSON queue
+    # serializer (RQ default = pickle → RCE from a poisoned queue message).
+    # Add the explicit JSON default once; an operator's own value (including
+    # an intentional pickle opt-out) is never overwritten.
+    migrate_build_queue_serializer
     ensure_persistent_core_paths
     host_tun_preflight
     # The compose TEMPLATE evolves between CLI releases (e.g. 1.0.0-alpha.7.2
@@ -2373,9 +2439,28 @@ cmd_doctor() {
     fi
 
     # --- build stack (f-buildzero-1): queue + local worker
+    # issue #20: the old check hard-coded "loopback-only" without looking.
+    # Verify the ACTUAL bind from Redis itself: with host networking an
+    # unauthenticated Redis on 0.0.0.0 is reachable from the internet.
     if docker ps --format '{{.Names}} {{.State}}' 2>/dev/null | grep -q '^zagros-redis running$' \
         && docker exec zagros-redis redis-cli ping 2>/dev/null | grep -q PONG; then
-        dr OK "build queue (redis)" "loopback-only, ephemeral"
+        local rbinds rbind external_bind=0
+        # redis-cli non-tty output is two lines: "bind" then the value
+        # (default is "* -::*" = every interface).
+        rbinds="$(docker exec zagros-redis redis-cli config get bind 2>/dev/null | tail -1 || true)"
+        for rbind in $rbinds; do
+            case "$rbind" in
+                127.0.0.1|::1|localhost) ;;
+                *) external_bind=1 ;;
+            esac
+        done
+        if (( external_bind == 1 )); then
+            dr FAIL "build queue (redis)" "listening on '${rbinds:-unknown}' — NOT loopback-only: an unauthenticated queue is reachable. Fix: zagros update (re-renders the compose file) then zagros restart"
+        elif [[ -z "$rbinds" ]]; then
+            dr WARN "build queue (redis)" "running, but its bind address could not be read back — verify with: docker exec zagros-redis redis-cli config get bind"
+        else
+            dr OK "build queue (redis)" "bound to ${rbinds}, ephemeral"
+        fi
     else
         dr FAIL "build queue (redis)" "zagros-redis not running — white-label builds will fail to dispatch"
     fi
@@ -2539,6 +2624,9 @@ cmd_repair() {
     done
     ensure_persistent_core_paths
     host_tun_preflight
+    # issue #20: repair also converges an existing .env onto the JSON queue
+    # serializer (no-op when the key is already present or .env is read-only).
+    migrate_build_queue_serializer
 
     db_kind="$(env_get ZAGROS_DB_KIND)"; db_kind="${db_kind:-sqlite}"
     [[ -f "$COMPOSE_FILE" ]] && old_hash="$(sha256sum "$COMPOSE_FILE" | cut -d' ' -f1)"
