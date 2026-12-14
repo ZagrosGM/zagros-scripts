@@ -1357,8 +1357,49 @@ uninstall_filesystem_sweep() {
     log_ok "removed $ZAGROS_HOME, $ZAGROS_DATA, $ZAGROS_ETC, units, cron jobs, cache, CLI and host agent"
 }
 
+_uninstall_openvpn_hook_subnets() {
+    # Tunnel subnets of the panel's OWN OpenVPN listeners: every listener's
+    # network-hook.sh is rendered with its CIDR subnet baked in. Only those
+    # subnets are swept from iptables — a tun device of some other VPN
+    # product is never touched.
+    local hook
+    [[ -d "$ZAGROS_DATA" ]] || return 0
+    while IFS= read -r hook; do
+        [[ -f "$hook" ]] || continue
+        grep -oE -- '(-s|-d) [0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}' "$hook" 2>/dev/null \
+            | awk '{print $2}'
+    done < <(find "$ZAGROS_DATA" -type f -name 'network-hook.sh' 2>/dev/null) | sort -u
+}
+
 uninstall_kernel_sweep() {
-    log_step "kernel sweep (Zagros-owned links, nftables table, mzwg rules)"
+    log_step "kernel sweep (Zagros links, nft table, mzwg + OpenVPN tun rules, policy ip rules)"
+    # Policy-routing ownership is recorded BEFORE anything is deleted:
+    # table ids live in 11000..28999 (table == fwmark == priority), the
+    # return/bypass marks sit at priorities 800/900 with fwmark 0x2000xxxx /
+    # 0x4000xxxx (app/cores/routing/policy.py _TABLE_MIN/_TABLE_SPAN).
+    local policy_tables=() policy_marks=() ovpn_subnets=()
+    if command -v ip >/dev/null 2>&1; then
+        local prio
+        while read -r prio; do
+            [[ -n "$prio" ]] || continue
+            policy_tables+=("$prio")
+        done < <(ip rule show 2>/dev/null | awk -F: '
+            $1 ~ /^[0-9]+$/ && $1+0 >= 11000 && $1+0 <= 28999 {print $1+0}
+        ' | sort -un)
+        # "priority fwmark" pairs so the delete is scoped to the mark pair and
+        # can never remove an unrelated rule sitting at the same priority.
+        while read -r pair; do
+            [[ -n "$pair" ]] || continue
+            policy_marks+=("$pair")
+        done < <(ip rule show 2>/dev/null | awk '
+            $1 ~ /^[0-9]+:$/ {
+                prio = $1; sub(/:$/, "", prio)
+                if ((prio == 800 || prio == 900) && match($0, /fwmark 0x[0-9a-fA-F]+/)) {
+                    print prio, substr($0, RSTART + 7, RLENGTH - 7)
+                }
+            }
+        ' | sort -u)
+    fi
     # f-wgleftover-1: host-network cores create links in the HOST kernel;
     # removing the container cannot delete them, so a leftover mzwg0 made the
     # next install's WireGuard start fail with no recovery. ONLY the
@@ -1378,20 +1419,56 @@ uninstall_kernel_sweep() {
         nft delete table inet zagros_policy >/dev/null 2>&1 \
             && log_info "removed nftables table: inet zagros_policy"
     fi
-    # iptables rules that reference a Zagros WireGuard interface
+    # issue #7: OpenVPN listener hooks add FORWARD + POSTROUTING rules scoped
+    # to the listener tunnel subnet; a SIGKILLed daemon or a renumbered tun
+    # device (up-hook -i tun0 vs next boot tun1) leaves them behind.
+    while read -r s; do
+        [[ -n "$s" ]] && ovpn_subnets+=("$s")
+    done < <(_uninstall_openvpn_hook_subnets)
+    # iptables rules that reference a Zagros WireGuard interface OR one of
+    # the panel's OpenVPN tunnel subnets (table tracked from iptables-save's
+    # *filter/*nat headers — every rule is deleted from its OWN table).
     if command -v iptables >/dev/null 2>&1 && command -v iptables-save >/dev/null 2>&1; then
-        local spec chain spec_args t rule
-        while read -r rule; do
-            [[ "$rule" == *mzwg* ]] || continue
-            t="filter"; [[ "$rule" == '-A nat'* || "$rule" == '-A "*nat"'* ]] && t="nat"
+        local spec_args t chain rule token match
+        while IFS=$'\t' read -r t rule; do
+            [[ -n "${rule:-}" && -n "${t:-}" ]] || continue
+            match=0
+            [[ "$rule" == *mzwg* ]] && match=1
+            if (( match == 0 && ${#ovpn_subnets[@]} > 0 )); then
+                for token in "${ovpn_subnets[@]}"; do
+                    [[ "$rule" == *" $token "* ]] && match=1 && break
+                done
+            fi
+            (( match )) || continue
             chain="${rule#-A }"; chain="${chain%% *}"
             spec_args="${rule#-A ${chain}}"; spec_args="${spec_args# }"
             # delete every duplicate of the same rule
             while iptables -t "$t" -C "$chain" $spec_args >/dev/null 2>&1; do
-                iptables -t "$t" -D "$chain" $spec_args >/dev/null 2>&1 || true
+                iptables -t "$t" -D "$chain" $spec_args >/dev/null 2>&1 || break
             done
-            log_info "removed iptables ${t}/${chain} rule referencing mzwg"
-        done < <(iptables-save 2>/dev/null | grep '^-A ' | grep 'mzwg' || true)
+            log_info "removed iptables ${t}/${chain} rule: ${rule}"
+        done < <(iptables-save 2>/dev/null | awk '
+            /^\*/ { t = substr($0, 2); next }
+            /^-A / { printf "%s\t%s\n", t, $0 }
+        ')
+    fi
+    # policy-routing ip rules + their route tables. Priority deletion repeats
+    # (iproute2 allows several rules at one priority) and is scoped: only the
+    # 11000..28999 policy range and the 800/900 return/bypass marks
+    # (fwmark 0x2000xxxx / 0x4000xxxx) are removed.
+    if command -v ip >/dev/null 2>&1; then
+        local p
+        for p in ${policy_tables[@]+"${policy_tables[@]}"}; do
+            while ip rule del priority "$p" >/dev/null 2>&1; do :; done
+            ip route flush table "$p" >/dev/null 2>&1 || true
+            log_info "removed policy ip rule + route table: priority/table $p"
+        done
+        for p in ${policy_marks[@]+"${policy_marks[@]}"}; do
+            # p = "<priority> <fwmark>" (the return / bypass conntrack marks)
+            # shellcheck disable=SC2086  # two words on purpose: prio + fwmark
+            while ip rule del priority $p >/dev/null 2>&1; do :; done
+            log_info "removed policy ip rule: priority/fwmark $p"
+        done
     fi
 }
 
