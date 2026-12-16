@@ -1174,10 +1174,60 @@ install_cli_file() {  # install_cli_file — place the running CLI into $ZAGROS_
             install -m 0755 "$src" "$target"
         fi
     else
-        curl -fsSL "$SCRIPTS_REPO_RAW/$ZAGROS_SCRIPTS_REF/zagros" -o "$target"
-        chmod 0755 "$target"
+        # Remote fetch (fresh install via `zagros advanced install`): land in
+        # a temp file first so a failed download never truncates a CLI that
+        # already exists.
+        local tmpsrc
+        tmpsrc="$(mktemp "${target}.XXXXXX")"
+        if curl -fsSL "$SCRIPTS_REPO_RAW/$ZAGROS_SCRIPTS_REF/zagros" -o "$tmpsrc" \
+            && bash -n "$tmpsrc" 2>/dev/null; then
+            chmod 0755 "$tmpsrc"
+            mv -f "$tmpsrc" "$target"
+        else
+            rm -f "$tmpsrc"
+            die "could not fetch the zagros CLI from $SCRIPTS_REPO_RAW/$ZAGROS_SCRIPTS_REF/zagros"
+        fi
     fi
     log_ok "CLI installed → $target"
+}
+
+# update_cli_self — refresh the INSTALLED CLI from this release's channel.
+# `zagros update` run through the bootstrap (zagros.sh) already carries a
+# freshly-downloaded script (ZAGROS_CLI_SELF → install_cli_file installs it).
+# It is the DIRECT `zagros update` that used to leave the CLI on its old
+# version while install_host_agent_files refreshed the host agent from the
+# network. Mirror the agent's rule for the CLI, but never downgrade: only a
+# remote script that is newer than this one, or announces the same version
+# with different contents (same-version hotfix), is installed.
+update_cli_self() {
+    local target="$ZAGROS_BIN/zagros" current="${ZAGROS_CLI_VERSION:-0}"
+    # The bootstrap path installs the running (freshly downloaded) script
+    # itself; only do the network check when the started CLI IS the
+    # installed file — i.e. a direct `zagros update`.
+    local self="${BASH_SOURCE[0]:-}"
+    [[ -n "$self" && -e "$target" && "$self" -ef "$target" ]] || return 0
+    command -v curl >/dev/null 2>&1 || return 0
+    local url="$SCRIPTS_REPO_RAW/$ZAGROS_SCRIPTS_REF/zagros" tmp remote
+    tmp="$(mktemp "${target}.update.XXXXXX")" || return 0
+    if ! curl -fsSL --max-time 30 "$url" -o "$tmp" 2>/dev/null; then
+        rm -f "$tmp"; log_warn "CLI self-update skipped (could not fetch $url)"; return 0
+    fi
+    if ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"; log_warn "CLI self-update skipped (downloaded script failed syntax check)"; return 0
+    fi
+    remote="$(grep -m1 -oE '^ZAGROS_CLI_VERSION="[^"]+"' "$tmp" | tr -d '"
+' | cut -d= -f2 || true)"
+    if [[ -z "$remote" ]]; then
+        rm -f "$tmp"; log_warn "CLI self-update skipped (no version in downloaded script)"; return 0
+    fi
+    if version_gt "$remote" "$current" || { [[ "$remote" == "$current" ]] && ! cmp -s "$tmp" "$target"; }; then
+        chmod 0755 "$tmp"
+        mv -f "$tmp" "$target"
+        log_ok "CLI updated ($current → $remote) → $target"
+    else
+        rm -f "$tmp"
+        log_info "CLI up to date ($current) — no newer scripts release on $ZAGROS_SCRIPTS_REF"
+    fi
 }
 
 wait_ssh_accounting_snapshot() {
@@ -2031,6 +2081,10 @@ cmd_update() {
     # an alpha.8.1 host receives this release's healthcheck and host agent,
     # not only the new panel image.
     install_cli_file
+    # A DIRECT `zagros update` (no bootstrap) has ZAGROS_CLI_SELF unset and
+    # install_cli_file is a no-op — refresh the installed CLI from the
+    # scripts channel instead, so the CLI moves with the panel.
+    update_cli_self
     install_host_agent_files
     ASSUME_YES=$yes
     [[ -n "$version" ]] || version="$(resolve_version "$channel")"

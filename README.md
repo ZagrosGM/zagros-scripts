@@ -65,6 +65,16 @@ image. Calling an older installed CLI cannot retroactively add the `SYS_ADMIN`
 capability required by the isolated native SoftEther client
 namespaces. The stack still grants no Docker socket and no host PID namespace.
 
+A plain `sudo zagros update` also keeps the CLI in step: when the installed
+CLI itself runs the update (no bootstrap), it fetches the script from the
+`ZAGROS_SCRIPTS_REF` channel (default `main`) before pulling the image and
+installs it only when it is newer — or the same version with different
+contents (a same-version hotfix). An unreachable/syntax-broken download is
+skipped with a warning and never truncates the installed CLI. The code that
+is still executing stays the old one for the current run; the fresh CLI is
+what every later `zagros …` call uses, and the host agent is refreshed the
+same way.
+
 **The panel (exactly one):** `http://<server-ip>:8000/dashboard/` — the unified
 Zagros dashboard. Cores, routing, outbounds, inbounds, DNS, certificates,
 sessions and devices are all managed there, and the Config Studio lives
