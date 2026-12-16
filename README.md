@@ -98,6 +98,27 @@ removed and now return 404).
    activation is unavailable, Panel Network desired state can still be saved
    and tested, but Apply remains explicitly disabled (no false-ready marker).
 
+Two interactive questions can appear during `install`:
+
+* **Database port conflict** (mysql / mariadb / postgresql only). The managed
+  database container runs with host networking, so its port must be free on
+  the host. When the vendor default (3306 / 5432) — or a previously configured
+  `ZAGROS_DB_PORT` — is already bound by another service or container, the
+  installer shows what holds it and asks for a port (Enter accepts the
+  suggested next free port). Non-interactive installs (`ASSUME_YES=1`, no TTY)
+  auto-pick the next free port and warn. The chosen port lands in
+  `ZAGROS_DB_PORT` and the database URLs in `.env`.
+* **App-build stack** (optional). Besides `zagros` and `zagros-db`, the panel
+  can ship two more containers for white-label app builds:
+  `zagros-redis` (the loopback-only queue) and `zagros-build-worker` (the
+  builder agent + Flutter/Android toolchain). The installer asks
+  `Install the app-build stack too? [y/n]`; `--with-builder` / `--no-builder`
+  answer it ahead of time. The choice is stored as `ZAGROS_BUILD_STACK=1|0`
+  in `.env` and re-read every time the compose project is rendered, so
+  `update`, `repair` and `restore` keep it. A `no` is never final:
+  `zagros builder install` adds the two containers to a running panel later,
+  `zagros builder uninstall` removes them (worker state kept).
+
 ### Requirements
 
 Linux (systemd or not), root, `curl`. The CLI additionally needs the Docker
@@ -157,8 +178,8 @@ it too. Commands are split in two: the **main** ones you use to run a panel,
 and **advanced** ones (`zagros advanced <command>`) for everything else.
 Exit codes: `0` ok, `1` error, `2` unknown command.
 
-Main: `up`, `down`, `restart`, `status`, `logs`, `update`, `cores`, `env`,
-`backup`, `restore`, `version`, `help`.
+Main: `up`, `down`, `restart`, `status`, `logs`, `update`, `cores`, `builder`,
+`env`, `backup`, `restore`, `version`, `help`.
 Advanced: `install`, `uninstall`, `rollback`, `start`, `stop`, `reload`,
 `shell`, `health`, `doctor`, `repair`, `migrate`, `sync`, `config`,
 `create-admin`, `reset-admin`, `install-host-agent`, `backup-service`,
@@ -177,6 +198,22 @@ being silently duplicated).
 | `cores update <core> [--version X]` | Update a core; `--version` pins one release (up or down). |
 | `cores uninstall <core> [--purge] [--force]` | Dependency-checked removal. |
 | `cores reload <core>` | Restart a single core, panel-aware. |
+
+### App-build stack (`zagros builder …`)
+
+Optional second half of the stack — needed only if the panel builds white-label
+client apps. Install asks once (`y/n`, default `y`); `--with-builder` /
+`--no-builder` answer it from the command line. The decision lives in `.env`
+(`ZAGROS_BUILD_STACK=1|0`), so every later `update` / `repair` / `restore`
+keeps it.
+
+| Command | Description |
+|---|---|
+| `builder` / `builder status` | Marker, container states, redis ping, worker enrollment. |
+| `builder install` | Add `zagros-redis` + `zagros-build-worker` to a running install: flips the marker, re-renders the compose project, pulls and starts them, waits for enrollment. |
+| `builder uninstall` | Remove the two containers and flip the marker to `0` (worker state kept on disk). |
+| `builder restart` | Restart the build-stack containers. |
+| `builder logs [worker\|redis]` | Follow build worker / queue logs. |
 
 ### Configuration (`zagros env …`)
 
@@ -197,7 +234,7 @@ is the single source of truth either way.
 
 | Command | Description |
 |---|---|
-| `install [--database sqlite\|mysql\|mariadb\|postgresql] [--version <tag>] [--channel stable\|prerelease] [--no-docker-install]` | One-command installation (see above). Default image tag: `latest`. |
+| `install [--database sqlite\|mysql\|mariadb\|postgresql] [--version <tag>] [--channel stable\|prerelease] [--with-builder\|--no-builder] [--no-docker-install]` | One-command installation (see above). Default image tag: `latest`. Asks for a free database port when the default is occupied, and whether to install the optional app-build stack (`zagros-redis` + `zagros-build-worker`). |
 | `update [--version <tag>] [--channel stable\|prerelease] [--no-backup] [--force] [-y]` | Pre-backup → tag/GHCR-digest check → pull → migrate → health gate → **auto-rollback on failure**. Without `--version` it follows `latest`; a failed move of `latest` rolls back to the exact release the previous image was built from. |
 | `start` / `stop` | Classic service control with health wait. |
 | `restart` | Recreate the panel — **always applies `.env` edits** (health gate). |

@@ -40,7 +40,7 @@ command -v curl >/dev/null 2>&1 || err "'curl' is required (apt/dnf/yum install 
 
 command="${1:-install}"
 [[ $# -gt 0 ]] && shift
-case "$command" in install|update|uninstall) ;; *) err "usage: ... -- install|update|uninstall [options]" ;; esac
+case "$command" in install|update|uninstall|builder) ;; *) err "usage: ... -- install|update|uninstall|builder [options]" ;; esac
 
 tmp="$(mktemp /tmp/zagros-cli.XXXXXX)"
 trap 'rm -f "$tmp"' EXIT

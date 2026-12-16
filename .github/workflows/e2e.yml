@@ -204,6 +204,35 @@ jobs:
             "http://127.0.0.1:8000/dashboard/" -o /dev/null -w 'post-reinstall dashboard: %{http_code}\n'
           sudo zagros health
 
+      - name: builder stack toggle + managed DB port contract (non-interactive)
+        run: |
+          set -e
+          # non-interactive install (ASSUME_YES) keeps the build stack ON
+          grep -q '^ZAGROS_BUILD_STACK=1' /opt/zagros/.env
+          docker ps --format '{{.Names}}' | grep -qx zagros-redis
+          docker ps --format '{{.Names}}' | grep -qx zagros-build-worker
+          sudo zagros builder status
+          # uninstall the two builder containers, then bring them back via CLI
+          sudo zagros builder uninstall
+          grep -q '^ZAGROS_BUILD_STACK=0' /opt/zagros/.env
+          ! docker ps -a --format '{{.Names}}' | grep -q '^zagros-build-worker$'
+          sudo zagros builder install
+          grep -q '^ZAGROS_BUILD_STACK=1' /opt/zagros/.env
+          docker ps --format '{{.Names}}' | grep -qx zagros-redis
+          docker ps --format '{{.Names}}' | grep -qx zagros-build-worker
+          # doctor reports the stack checks (doctor exits non-zero on any
+          # failure, so capture its report instead of piping under pipefail)
+          doc="$(sudo zagros doctor --json || true)"
+          grep -q '"check": "build worker"' <<<"$doc"
+          grep -q '"check": "build queue (redis)"' <<<"$doc"
+          # the managed DB listens on the port .env records (default or asked)
+          db="$(sudo zagros config get ZAGROS_DB_KIND)"
+          if [ "$db" != "sqlite" ]; then
+            cur="$(sudo zagros config get ZAGROS_DB_PORT)"
+            echo "managed db=$db on port $cur"
+            sudo ss -lnt | grep -q "[:.]$cur "
+          fi
+
       - name: final cleanup uninstall
         if: always()
         run: sudo zagros uninstall --yes || true

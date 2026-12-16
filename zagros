@@ -435,6 +435,325 @@ db_answers() {  # true once the managed database accepts TCP connections
 panel_version() { hostctl version 2>/dev/null | jq -r '.panel_version // "unknown"' 2>/dev/null || echo unknown; }
 
 # --------------------------------------------------------------------------- #
+#  port allocation helpers (install-time DB port conflict handling)            #
+# --------------------------------------------------------------------------- #
+default_db_port() {  # default_db_port <db-kind> → the vendor default port
+    case "$1" in
+        mysql|mariadb) printf '3306' ;;
+        postgresql)    printf '5432' ;;
+        *)             printf '' ;;
+    esac
+}
+
+port_valid() {  # port_valid <port> → true for an integer 1..65535
+    [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+port_in_use() {  # port_in_use <port> → true when ANY socket is bound to it
+    # The managed db runs with network_mode: host, so "occupied" means the
+    # host has the port bound — by a local service, a container, or anything
+    # else listening on any interface. Probe every way available and answer
+    # "in use" on the first positive so a conflict is never missed.
+    local port="$1" out=""
+    if command -v ss >/dev/null 2>&1; then
+        out="$(ss -H -ltn 2>/dev/null | awk '{print $4}' || true)"
+        if grep -qE "[:.]${port}\$" <<<"$out"; then return 0; fi
+        if [[ -n "$out" ]]; then return 1; fi   # ss answered: no match
+    fi
+    if command -v netstat >/dev/null 2>&1; then
+        out="$(netstat -ltn 2>/dev/null | awk 'NR>2{print $4}' || true)"
+        if grep -qE "[:.]${port}\$" <<<"$out"; then return 0; fi
+        if [[ -n "$out" ]]; then return 1; fi
+    fi
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+    fi
+    # Portable fallback: a TCP connect to loopback succeeds only when a
+    # listener exists. One second is plenty for loopback.
+    if timeout 1 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then return 0; fi
+    return 1
+}
+
+port_owner_hint() {  # port_owner_hint <port> → short description of the holder (best effort)
+    local port="$1" raw="" proc="" pid=""
+    if command -v ss >/dev/null 2>&1; then
+        raw="$(ss -H -ltnp 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {print $6; exit}' || true)"
+        if [[ "$raw" =~ \"([^\"]+)\" ]]; then proc="${BASH_REMATCH[1]}"; fi
+        if [[ "$raw" =~ pid=([0-9]+) ]]; then pid="${BASH_REMATCH[1]}"; fi
+        if [[ -n "$proc" ]]; then
+            printf '%s%s' "$proc" "${pid:+ (pid $pid)}"; return 0
+        fi
+    fi
+    if command -v lsof >/dev/null 2>&1; then
+        read -r proc pid < <(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | awk 'NR==2{print $1" " $2}') || true
+        if [[ -n "${proc:-}" ]]; then
+            printf '%s%s' "$proc" "${pid:+ (pid $pid)}"; return 0
+        fi
+    fi
+    return 0
+}
+
+port_suggest_free() {  # port_suggest_free <preferred> → preferred if free, else the next free one
+    local p="${1:-}" i
+    port_valid "$p" || p="$(default_db_port "$p")"
+    port_valid "$p" || p=3306
+    for (( i = 0; i < 200; i++ )); do
+        if ! port_in_use "$p"; then printf '%s' "$p"; return 0; fi
+        p=$(( p + 1 ))
+        (( p > 65535 )) && p=1024
+    done
+    printf '%s' "$p"
+}
+
+ask_db_port() {  # ask_db_port <db-kind> — resolve ZAGROS_DB_PORT, prompting on conflict
+    # The managed MySQL/MariaDB/PostgreSQL containers run with network_mode:
+    # host, so their port must be free on the host. If the vendor default is
+    # already occupied (a distro service, another container, a tunnel, …) the
+    # operator is asked for a port instead of letting the container die at
+    # bind time. ASSUME_YES / non-interactive auto-picks the next free port
+    # (with a warning) instead of asking.
+    local db_kind="$1" def_port cur_port chosen="" owner hint
+    def_port="$(default_db_port "$db_kind")"
+    # An explicit ZAGROS_DB_PORT (shell env or an existing .env) is the
+    # operator's request; otherwise start from the vendor default.
+    cur_port="${ZAGROS_DB_PORT:-$(env_get ZAGROS_DB_PORT)}"
+    port_valid "$cur_port" || cur_port="$def_port"
+    if ! port_in_use "$cur_port"; then
+        printf '%s' "$cur_port"; return 0
+    fi
+    owner="$(port_owner_hint "$cur_port")"
+    hint="port $cur_port is already in use${owner:+ by $owner}"
+    log_warn "$hint — the $db_kind container cannot bind it (host networking)"
+    if [[ "${ASSUME_YES:-0}" == "1" ]] || [[ ! -t 0 ]]; then
+        chosen="$(port_suggest_free "$cur_port")"
+        log_warn "non-interactive install: using $chosen instead of $cur_port"
+        printf '%s' "$chosen"; return 0
+    fi
+    while :; do
+        local suggestion reply
+        suggestion="$(port_suggest_free "$cur_port")"
+        read -r -p "  choose a port for $db_kind [default $suggestion, current $cur_port]: " reply || reply=""
+        reply="${reply//[[:space:]]/}"
+        [[ -z "$reply" ]] && reply="$suggestion"
+        if ! port_valid "$reply"; then
+            log_warn "invalid port: $reply (expected 1-65535)"
+            continue
+        fi
+        if port_in_use "$reply"; then
+            local owner2
+            owner2="$(port_owner_hint "$reply")"
+            log_warn "port $reply is already in use${owner2:+ by $owner2} — pick another"
+            continue
+        fi
+        chosen="$reply"; break
+    done
+    printf '%s' "$chosen"
+}
+
+build_stack_enabled() {  # true unless the .env records ZAGROS_BUILD_STACK=0
+    local v
+    v="$(env_get ZAGROS_BUILD_STACK)"
+    case "${v:-1}" in
+        0|no|false|off) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+ask_build_stack() {  # ask_build_stack [1|0] — resolve the install-time build-stack choice
+    # The app-build stack is two extra containers next to zagros/zagros-db:
+    # zagros-redis (the queue) and zagros-build-worker (the builder agent +
+    # Flutter/Android toolchain). It is genuinely optional: hosts that never
+    # build white-label apps skip them. --with-builder/--no-builder (or
+    # ASSUME_YES / a non-interactive stdin) resolve the question without a
+    # prompt; the interactive default stays ON (what installs always shipped).
+    local forced="${1:-}" reply
+    case "$forced" in
+        1|yes|y) printf '1'; return 0 ;;
+        0|no|n)  printf '0'; return 0 ;;
+    esac
+    if [[ "${ASSUME_YES:-0}" == "1" ]] || [[ ! -t 0 ]]; then
+        printf '1'; return 0
+    fi
+    while :; do
+        read -r -p "  Install the app-build stack too (zagros-build-worker + zagros-redis)? [y/n] " reply || reply=""
+        reply="$(printf '%s' "$reply" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        case "$reply" in
+            y|yes) printf '1'; return 0 ;;
+            n|no)  printf '0'; return 0 ;;
+            *) log_warn "please answer y or n" ;;
+        esac
+    done
+}
+
+
+# --------------------------------------------------------------------------- #
+#  app-build stack (optional: zagros-redis + zagros-build-worker)              #
+# --------------------------------------------------------------------------- #
+# The install question "install the app-build stack?" is remembered in the
+# .env as ZAGROS_BUILD_STACK=1|0 and re-read by render_compose, so update /
+# repair / restore all keep the compose project honest. A "no" at install is
+# never final: `zagros builder install` adds the two containers later.
+builder_containers() {  # names, in dependency order
+    printf 'zagros-redis zagros-build-worker'
+}
+
+cmd_builder_status() {
+    require_installed
+    log_step "App-build stack (zagros-redis + zagros-build-worker)"
+    local marker
+    marker="$(env_get ZAGROS_BUILD_STACK)"
+    if build_stack_enabled; then
+        printf '  %-22s %s\n' "stack marker:" "enabled (ZAGROS_BUILD_STACK=${marker:-1})"
+    else
+        printf '  %-22s %s\n' "stack marker:" "disabled (ZAGROS_BUILD_STACK=$marker)"
+    fi
+    local c state
+    for c in $(builder_containers); do
+        state="$(docker inspect --format '{{.State.Status}}' "$c" 2>/dev/null || echo absent)"
+        printf '  %-22s %s\n' "$c:" "$state"
+    done
+    local names ping_out
+    names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+    ping_out="$(docker exec zagros-redis redis-cli ping 2>/dev/null || true)"
+    if grep -qx 'zagros-redis' <<<"$names" && [[ "$ping_out" == *PONG* ]]; then
+        log_ok "queue (redis): answering on loopback"
+    else
+        log_warn "queue (redis): not answering"
+    fi
+    if [[ -s "$ZAGROS_DATA/build-worker/worker.token" ]]; then
+        log_ok "worker: enrolled (token on disk)"
+    elif [[ -s "$ZAGROS_DATA/build-worker/register-token" ]]; then
+        log_info "worker: register token issued — container enrolls when it starts"
+    else
+        log_info "worker: not enrolled yet (the panel issues the token at startup)"
+    fi
+    if ! build_stack_enabled; then
+        log_info "add the stack: zagros builder install"
+    fi
+}
+
+cmd_builder_install() {
+    require_root; require_installed
+    compose_probe
+    local db_kind
+    db_kind="$(env_get ZAGROS_DB_KIND)"; db_kind="${db_kind:-sqlite}"
+    log_step "Installing the app-build stack (zagros-redis + zagros-build-worker)"
+    # 1. flip the marker + make sure the queue keys exist for old installs.
+    env_set ZAGROS_BUILD_STACK 1
+    local added_redis=0
+    if ! grep -qE '^ZAGROS_REDIS_URL=.' "$ENV_FILE" 2>/dev/null; then
+        printf '\n# ── build system (white-label apps) ──\nZAGROS_REDIS_URL=redis://127.0.0.1:6379/0\n# ZAGROS_BUILD_WORKER_TAG=latest\n' >> "$ENV_FILE"
+        added_redis=1
+    fi
+    migrate_build_queue_serializer
+    # 2. re-render the compose project so the two services exist in it.
+    render_compose "$db_kind"
+    # 3. pull + start ONLY the two builder containers (the panel keeps running).
+    log_step "Pulling build-stack images"
+    compose pull zagros-redis zagros-build-worker >/dev/null \
+        || die "could not pull the build-stack images (redis + build worker)"
+    log_step "Starting build-stack containers"
+    compose up -d zagros-redis zagros-build-worker >/dev/null \
+        || die "build-stack containers failed to start — see: zagros builder logs"
+    wait_healthy zagros-redis 90 "redis" \
+        || log_warn "redis is slow to become healthy — check: zagros builder logs redis"
+    # 4. a legacy .env that had no ZAGROS_REDIS_URL only reaches the running
+    #    panel after a recreate (compose mounts the file; the panel reads it
+    #    at boot). Fresh installs already carry the key — no restart needed.
+    if (( added_redis )); then
+        log_step "Restarting the panel so it picks up ZAGROS_REDIS_URL"
+        compose up -d --force-recreate "$SERVICE" >/dev/null || true
+        wait_healthy "$SERVICE" 240 "panel" \
+            || log_warn "panel slow after restart — check: zagros logs"
+    fi
+    # 5. the worker enrolls itself from the panel-maintained register token;
+    #    give it a bounded window and report honestly either way.
+    local i token_ok=0
+    for (( i = 0; i < 15; i++ )); do
+        [[ -s "$ZAGROS_DATA/build-worker/worker.token" ]] && { token_ok=1; break; }
+        sleep 2
+    done
+    if (( token_ok )); then
+        log_ok "build stack installed — worker enrolled"
+    else
+        log_warn "build stack installed — the worker is still enrolling (it waits for the panel); check: zagros builder status"
+    fi
+}
+
+cmd_builder_uninstall() {
+    require_root; require_installed
+    compose_probe
+    local db_kind
+    db_kind="$(env_get ZAGROS_DB_KIND)"; db_kind="${db_kind:-sqlite}"
+    log_step "Removing the app-build stack (containers only; data kept)"
+    # Stop/remove through compose when the services are still in the project,
+    # then sweep by name so a stale compose cannot strand a container.
+    compose stop zagros-build-worker zagros-redis >/dev/null 2>&1 || true
+    compose rm -sf zagros-build-worker zagros-redis >/dev/null 2>&1 || true
+    local c
+    for c in $(builder_containers); do
+        docker rm -f "$c" >/dev/null 2>&1 || true
+    done
+    env_set ZAGROS_BUILD_STACK 0
+    render_compose "$db_kind"
+    log_ok "build stack removed — re-add any time with: zagros builder install"
+    log_info "worker state kept at $ZAGROS_DATA/build-worker (enrollment/token files)"
+}
+
+cmd_builder_restart() {
+    require_root; require_installed
+    compose_probe
+    build_stack_enabled || die "the build stack is disabled — enable it first: zagros builder install"
+    compose restart zagros-redis zagros-build-worker >/dev/null
+    log_ok "build-stack containers restarted"
+}
+
+cmd_builder_logs() {
+    require_installed
+    local svc="zagros-build-worker" args=(--tail=200) follow=1
+    while (($#)); do
+        case "$1" in
+            --no-follow|-F) follow=0; shift ;;
+            --tail) args=(--tail="$2"); shift 2 ;;
+            --tail=*) args=(--tail="${1#*=}"); shift ;;
+            redis|zagros-redis) svc="zagros-redis"; shift ;;
+            worker|build-worker|zagros-build-worker) svc="zagros-build-worker"; shift ;;
+            *) die "usage: zagros builder logs [worker|redis] [--tail N] [--no-follow]" ;;
+        esac
+    done
+    (( follow )) && args+=(-f)
+    compose logs "${args[@]}" "$svc"
+}
+
+cmd_builder() {
+    local sub="${1:-status}"
+    [[ $# -gt 0 ]] && shift || true
+    case "$sub" in
+        status|show|ls)              cmd_builder_status ;;
+        install|enable|add)          cmd_builder_install "$@" ;;
+        uninstall|disable|remove|rm) cmd_builder_uninstall "$@" ;;
+        restart|reload)              cmd_builder_restart "$@" ;;
+        logs)                        cmd_builder_logs "$@" ;;
+        -h|--help|help)
+            cat <<EOF
+${C_BLD}zagros builder${C_RST} <action>
+
+  ${C_BLU}status${C_RST}                  ${C_PNK}state of the app-build stack (redis + build worker)${C_RST}
+  ${C_BLU}install${C_RST}                 ${C_PNK}add the two builder containers to a running install${C_RST}
+  ${C_BLU}uninstall${C_RST}               ${C_PNK}remove the builder containers (data kept)${C_RST}
+  ${C_BLU}restart${C_RST}                 ${C_PNK}restart the builder containers${C_RST}
+  ${C_BLU}logs${C_RST} ${C_DIM}[worker|redis]${C_RST}    ${C_PNK}follow the build worker / queue logs${C_RST}
+
+The build stack is optional: it installs the Flutter/Android build worker so
+the panel can build white-label apps. "zagros install" asks once (y/n); a
+"no" is not final — ${C_BLD}zagros builder install${C_RST} adds it later.
+EOF
+            ;;
+        *) log_err "unknown builder action: $sub"; echo; cmd_builder help; exit 2 ;;
+    esac
+}
+
+# --------------------------------------------------------------------------- #
 #  compose templates (self-contained — no repo checkout needed)               #
 # --------------------------------------------------------------------------- #
 render_compose() {  # render_compose <db-kind> — writes $COMPOSE_FILE
@@ -488,12 +807,17 @@ services:
       start_interval: 5s
 YAML
 )
-    # f-buildzero-1: the build stack ships WITH the panel — a Redis queue
+    # The app-build stack is OPTIONAL (asked at install; toggle later with
+    # `zagros builder install` / `zagros builder uninstall`): a Redis queue
     # (loopback-only, ephemeral) and the compose-managed worker container
     # (image: full Flutter/Android toolchain + the zagros_builder agent).
     # The worker enrolls itself from the register-token file the panel
     # runtime maintains under <data>/build-worker/, so a fresh install can
-    # build apps without any operator steps.
+    # build apps without any operator steps. The .env marker
+    # ZAGROS_BUILD_STACK decides whether the two services are part of the
+    # compose project (rendered here), so update/repair/restore stay honest.
+    aux_svc=""
+    if build_stack_enabled; then
     aux_svc=$(cat <<'YAML'
 
   zagros-redis:
@@ -536,6 +860,7 @@ YAML
         condition: service_healthy
 YAML
 )
+    fi
     case "$db_kind" in
         mysql|mariadb)
             local img="mysql:8.4" ping="mysqladmin" mysqlx_flag=""
@@ -622,6 +947,14 @@ YAML
 render_env() {  # render_env <db-kind> <image-tag> — writes the full $ENV_FILE
     local db_kind="$1" tag="$2"
     local secret legacy_url platform_url db_port="" db_user="" db_pass="" db_root=""
+    local build_stack="${ZAGROS_BUILD_STACK:-}"
+    # The caller resolved the build-stack question (ask_build_stack) and
+    # exported the answer; fall back to the current .env marker otherwise.
+    if [[ "$build_stack" != "0" && "$build_stack" != "1" ]]; then
+        if build_stack_enabled; then build_stack="1"; else build_stack="0"; fi
+    fi
+    build_stack="${build_stack//[^01]/}"
+    [[ -n "$build_stack" ]] || build_stack="1"
     secret="$(gen_secret 32)"
     case "$db_kind" in
         sqlite)
@@ -686,8 +1019,12 @@ TLS_MODE=auto
 # UVICORN_UDS=
 
 # ── build system (white-label apps) ──
-# The Redis queue and the build worker ship with the panel — nothing to
-# configure. Pin the worker image with ZAGROS_BUILD_WORKER_TAG if needed.
+# ZAGROS_BUILD_STACK=1 renders the optional build containers (zagros-redis +
+# zagros-build-worker) into the compose project. 0 omits them entirely (the
+# panel itself still boots). Toggle any time: zagros builder install|uninstall
+ZAGROS_BUILD_STACK=$build_stack
+# The Redis queue and the build worker live in those containers — nothing to
+# configure inside the panel. Pin the worker image with ZAGROS_BUILD_WORKER_TAG.
 ZAGROS_REDIS_URL=redis://127.0.0.1:6379/0
 # issue #20: JSON job serialization (never pickle — a poisoned queue message
 # must not become code execution inside the panel/worker). pickle stays
@@ -1158,7 +1495,7 @@ install_failure_cleanup() {
 }
 
 cmd_install() {
-    local db_kind="sqlite" version="" channel="stable"
+    local db_kind="sqlite" version="" channel="stable" builder_choice=""
     while (($#)); do
         case "$1" in
             --database) db_kind="$2"; shift 2 ;;
@@ -1167,6 +1504,8 @@ cmd_install() {
             --version=*) version="${1#*=}"; shift ;;
             --channel) channel="$2"; shift 2 ;;
             --channel=*) channel="${1#*=}"; shift ;;
+            --with-builder|--builder) builder_choice=1; shift ;;
+            --no-builder) builder_choice=0; shift ;;
             --no-docker-install) AUTO_INSTALL_DOCKER=0; shift ;;
             --help|-h) install_help; return 0 ;;
             *) die "unknown install option: $1 (see: zagros install --help)" ;;
@@ -1199,6 +1538,26 @@ cmd_install() {
     # Undo the partial install instead of stranding the host.
     INSTALL_COMPLETE=0
     trap install_failure_cleanup EXIT
+
+    # Database port: the managed MySQL/MariaDB/PostgreSQL containers run
+    # with host networking, so their port must be free on the host. When the
+    # vendor default is already taken (a distro service, another container,
+    # a tunnel…) ask for a port instead of letting the container die at bind.
+    if [[ "$db_kind" != "sqlite" ]]; then
+        local resolved_db_port
+        resolved_db_port="$(ask_db_port "$db_kind")"
+        export ZAGROS_DB_PORT="$resolved_db_port"
+    fi
+
+    # Build stack (zagros-redis + zagros-build-worker): genuinely optional.
+    local build_stack
+    build_stack="$(ask_build_stack "$builder_choice")"
+    export ZAGROS_BUILD_STACK="$build_stack"
+    if [[ "$build_stack" == "1" ]]; then
+        log_info "app-build stack: enabled (zagros-redis + zagros-build-worker)"
+    else
+        log_info "app-build stack: skipped — add it later with: zagros builder install"
+    fi
 
     render_env "$db_kind" "$version"
     render_compose "$db_kind"
@@ -1267,6 +1626,12 @@ Next steps:
   4. Install a core when needed:    zagros install-core <xray|sing-box|wireguard|openvpn|ssh|softether>
      (or from the panel: Cores → catalog → install — same capability engine)
 EOF
+    if [[ "$build_stack" != "1" ]]; then
+        cat <<EOF
+  5. App-build stack (skipped):      zagros builder install
+     (adds zagros-redis + zagros-build-worker so the panel can build white-label apps)
+EOF
+    fi
 }
 install_help() {
     cat <<EOF
@@ -1277,12 +1642,22 @@ zagros install — one-command installation
                       which follows stable releases — 'zagros update' moves with it)
   --channel stable|prerelease   when no --version is given: 'latest' (default)
                       or the newest pre-release tag published on GitHub
+  --with-builder      install the app-build stack (zagros-redis + zagros-build-worker)
+  --no-builder        skip the app-build stack (add it later: zagros builder install)
+                      without either flag the installer asks: "install the app-build
+                      stack too? [y/n]" — the default is y
   --no-docker-install       do not auto-install Docker when missing
+
+Interactive prompts:
+  * MySQL/MariaDB/PostgreSQL installs: when the vendor default port (3306/5432)
+    is already in use on the host, the installer asks for a free port and puts
+    the managed database on it (host networking cannot share a bound port).
+  * The app-build stack question above (answered by --with-builder/--no-builder).
 
 Examples:
   sudo bash -c "\$(curl -fsSL $SCRIPTS_REPO_RAW/main/zagros.sh)" -- install
   zagros install --database postgresql
-  zagros install --database mysql --version v1.0.0
+  zagros install --database mysql --version v1.0.0 --no-builder
 EOF
 }
 
@@ -1329,8 +1704,8 @@ uninstall_summary() {
     cache=0; [[ -e $HOME/.cache/zagros ]] && cache=1
     cat <<EOF
 The following will be PERMANENTLY destroyed (full uninstall):
-  containers:    ${containers:-0} (zagros, zagros-db, any zagros-*)
-  images:        ${images:-0} (panel: $IMAGE_REPO, db: mysql/mariadb/postgres)
+  containers:    ${containers:-0} (zagros, zagros-db, any zagros-*: build worker, redis)
+  images:        ${images:-0} (panel: $IMAGE_REPO, db: mysql/mariadb/postgres, build: redis + build worker)
   volumes:       ${volumes:-0} (any zagros-* docker volume)
   networks:      ${networks:-0} (any zagros-* docker network)
   systemd units: ${units:-0} (any ${SYSTEMD_DIR}/zagros* unit)
@@ -1372,6 +1747,11 @@ uninstall_docker_sweep() {
         # db tags we create ourselves (postgres/mysql/mariadb pinned by installer)
         docker rmi -f "$i" >/dev/null 2>&1 || true
     done < <(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^(mysql|mariadb|postgres):' || true)
+    # build-stack images: the build worker (ghcr) and the redis queue image
+    while read -r i; do
+        [[ -n "$i" ]] || continue
+        docker rmi -f "$i" >/dev/null 2>&1 || true
+    done < <(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^(redis:|ghcr\.io/zagrosgm/zagros-build-worker:)' || true)
     # 4. volumes (named leftovers — compose volumes and manual strays)
     local v
     while read -r v; do
@@ -1739,6 +2119,11 @@ update_apply() {  # update_apply <tag> → 0 ok / 1 failed / 130 interrupted
     # queue URL here (the compose template interpolates it).
     grep -qE "^ZAGROS_REDIS_URL=." "$ENV_FILE" 2>/dev/null \
         || printf '\n# ── build system (white-label apps) ──\nZAGROS_REDIS_URL=redis://127.0.0.1:6379/0\n# ZAGROS_BUILD_WORKER_TAG=latest\n' >> "$ENV_FILE"
+    # Installs that pre-date the optional build-stack question always shipped
+    # the two containers; record the marker so render_compose keeps rendering
+    # them for those hosts (a missing marker means "enabled", an explicit 0
+    # means the operator chose to skip — never overwritten here).
+    grep -qE '^ZAGROS_BUILD_STACK=' "$ENV_FILE" 2>/dev/null || env_set ZAGROS_BUILD_STACK 1
     # issue #20 migration: existing installs pre-date the JSON queue
     # serializer (RQ default = pickle → RCE from a poisoned queue message).
     # Add the explicit JSON default once; an operator's own value (including
@@ -2438,11 +2823,15 @@ cmd_doctor() {
         dr FAIL "database" "panel db-check failed (container healthy?)"
     fi
 
-    # --- build stack (f-buildzero-1): queue + local worker
+    # --- build stack (f-buildzero-1): queue + local worker — OPTIONAL.
+    # A host installed with the build stack skipped (ZAGROS_BUILD_STACK=0)
+    # is honest about it: no containers expected, a single INFO line.
     # issue #20: the old check hard-coded "loopback-only" without looking.
     # Verify the ACTUAL bind from Redis itself: with host networking an
     # unauthenticated Redis on 0.0.0.0 is reachable from the internet.
-    if docker ps --format '{{.Names}} {{.State}}' 2>/dev/null | grep -q '^zagros-redis running$' \
+    if ! build_stack_enabled; then
+        dr_kv "build stack" "disabled at install (ZAGROS_BUILD_STACK=0) — enable with: zagros builder install"
+    elif docker ps --format '{{.Names}} {{.State}}' 2>/dev/null | grep -q '^zagros-redis running$' \
         && docker exec zagros-redis redis-cli ping 2>/dev/null | grep -q PONG; then
         local rbinds rbind external_bind=0
         # redis-cli non-tty output is two lines: "bind" then the value
@@ -2464,17 +2853,19 @@ cmd_doctor() {
     else
         dr FAIL "build queue (redis)" "zagros-redis not running — white-label builds will fail to dispatch"
     fi
-    local wstate wline
-    wline="$(docker ps --format '{{.Names}} {{.Status}}' 2>/dev/null | grep '^zagros-build-worker ' || true)"
-    if [[ -n "$wline" ]]; then
-        wstate="$(printf '%s' "$wline" | grep -o 'Up [^(]*' | head -1)"
-        if [[ -n "$(docker exec zagros-build-worker sh -c 'test -s /var/lib/zagros/build-worker/worker.token && echo ok' 2>/dev/null)" ]]; then
-            dr OK "build worker" "zagros-build-worker ${wstate:-running} (enrolled)"
+    if build_stack_enabled; then
+        local wstate wline
+        wline="$(docker ps --format '{{.Names}} {{.Status}}' 2>/dev/null | grep '^zagros-build-worker ' || true)"
+        if [[ -n "$wline" ]]; then
+            wstate="$(printf '%s' "$wline" | grep -o 'Up [^(]*' | head -1)"
+            if [[ -n "$(docker exec zagros-build-worker sh -c 'test -s /var/lib/zagros/build-worker/worker.token && echo ok' 2>/dev/null)" ]]; then
+                dr OK "build worker" "zagros-build-worker ${wstate:-running} (enrolled)"
+            else
+                dr WARN "build worker" "running, not enrolled yet (waits for the panel's register token)"
+            fi
         else
-            dr WARN "build worker" "running, not enrolled yet (waits for the panel's register token)"
+            dr FAIL "build worker" "zagros-build-worker not running — white-label builds will never start"
         fi
-    else
-        dr FAIL "build worker" "zagros-build-worker not running — white-label builds will never start"
     fi
 
     # --- cores
@@ -2622,6 +3013,10 @@ cmd_repair() {
             log_ok "repaired missing key $k"
         fi
     done
+    # A repair converges a legacy .env onto the optional build-stack marker:
+    # missing means "enabled" (the historical default), an explicit 0/1 set
+    # by install or `zagros builder` is respected.
+    grep -qE '^ZAGROS_BUILD_STACK=' "$ENV_FILE" 2>/dev/null || env_set ZAGROS_BUILD_STACK 1
     ensure_persistent_core_paths
     host_tun_preflight
     # issue #20: repair also converges an existing .env onto the JSON queue
@@ -3120,6 +3515,8 @@ ${C_BLD}main${C_RST}
   ${C_BLU}cores${C_RST}                     ${C_PNK}installed cores: state, version, health${C_RST}
   ${C_BLU}cores${C_RST} ${C_DIM}install|update|uninstall|reload <core>${C_RST}
                              ${C_PNK}manage one core (--version X pins a release)${C_RST}
+  ${C_BLU}builder${C_RST} ${C_DIM}[status|install|uninstall|restart|logs]${C_RST}
+                             ${C_PNK}optional app-build stack (redis + build worker)${C_RST}
   ${C_BLU}env${C_RST} ${C_DIM}[show|edit|get K|set K V]${C_RST}
                              ${C_PNK}the .env — the single source of truth${C_RST}
   ${C_BLU}backup${C_RST} ${C_DIM}[--logs]${C_RST}           ${C_PNK}full backup: db, config, certs, keys, cores${C_RST}
@@ -3143,7 +3540,8 @@ advanced_help() {
     cat <<EOF
 ${C_BLD}zagros advanced${C_RST} <command> [options]
 
-  ${C_BLU}install${C_RST}                   ${C_PNK}one-command install (--database sqlite|mysql|mariadb|postgresql)${C_RST}
+  ${C_BLU}install${C_RST}                   ${C_PNK}one-command install (--database sqlite|mysql|mariadb|postgresql [--no-builder])${C_RST}
+  ${C_BLU}builder${C_RST} ${C_DIM}[status|install|uninstall]${C_RST}  ${C_PNK}optional app-build stack (redis + build worker)${C_RST}
   ${C_BLU}uninstall${C_RST} ${C_DIM}[--yes]${C_RST}         ${C_PNK}full removal of containers, images, data and this CLI${C_RST}
   ${C_BLU}rollback${C_RST} ${C_DIM}[--to <tag>]${C_RST}     ${C_PNK}return to a previous version${C_RST}
   ${C_BLU}start${C_RST} ${C_DIM}|${C_RST} ${C_BLU}stop${C_RST} ${C_DIM}|${C_RST} ${C_BLU}reload${C_RST}     ${C_PNK}finer service control than up/down/restart${C_RST}
@@ -3251,6 +3649,7 @@ dispatch() {
         config)           cmd_config "$@" ;;
         env)              cmd_env "$@" ;;
         cores)            cmd_cores "$@" ;;
+        builder)          cmd_builder "$@" ;;
         create-admin)     cmd_create_admin "$@" ;;
         reset-admin)      cmd_reset_admin "$@" ;;
         install-host-agent) cmd_install_host_agent "$@" ;;
@@ -3275,7 +3674,8 @@ advanced_main() {
         -h|--help|help) advanced_help; return 0 ;;
         install|uninstall|rollback|start|stop|reload|shell|health|doctor|repair|\
         migrate|config|create-admin|reset-admin|install-host-agent|backup-service|\
-        clean|prune|sync|list-cores|install-core|uninstall-core|update-core|reload-core) ;;
+        clean|prune|sync|list-cores|install-core|uninstall-core|update-core|reload-core|\
+        builder) ;;
         *) log_err "'$cmd' is not an advanced command"; echo; advanced_help; exit 2 ;;
     esac
     dispatch "$cmd" "$@"
